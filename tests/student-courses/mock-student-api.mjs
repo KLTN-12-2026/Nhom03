@@ -1,0 +1,438 @@
+// BACKEND GIẢ LẬP CHỈ DÙNG CHO KIỂM THỬ GIAO DIỆN S1–S4 (kể cả Tổng quan) và S5.4d (làm/nộp quiz) – không dùng database,
+// không phải code production. S5.4d mô phỏng StudentQuizController, StudentQuizSubmissionController, SubmitQuizRequest,
+// QuizSubmissionService (tra token → replay 200 / 409 → 404 / 422 → 201) và QuizGrader.
+// Mô phỏng hợp đồng P0.2b-5 đọc từ backend: StudentCourseController (index/show/enroll/myCourses), StudentCourseResource,
+// StudentEnrollmentResource, ListStudentCoursesRequest, EnsureUserHasRole, CoursePolicy (404 khi không được xem).
+// Vai trò lấy từ cookie mock_role (student | admin); không có cookie → 401.
+// Điều khiển kịch bản: POST /__control (JSON), POST /__reset, GET /__log.
+// Usage: node mock-student-api.mjs [port=8003]
+import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:http'
+
+const PORT = Number(process.argv[2] ?? 8003)
+const ORIGIN = 'http://localhost:5174'
+const student = { id: 2, full_name: 'Sinh viên Thử', email: 'sv@example.com', role: 'student' }
+const admin = { id: 1, full_name: 'Quản trị viên Thử', email: 'admin@example.com', role: 'admin' }
+
+let courses, enrollments, control, log, nextEnrollmentId, materials, quizzes, documents
+let quizQuestions, submissions, nextSubmissionId
+const iso = (minutesAgo) => new Date(Date.now() - minutesAgo * 60000).toISOString()
+
+function reset() {
+  courses = new Map()
+  const subjects = ['Cơ sở dữ liệu', 'Lập trình web', 'Trí tuệ nhân tạo', 'Toán rời rạc']
+  for (let i = 1; i <= 15; i++) {
+    courses.set(i, {
+      id: i,
+      title: `Khóa học mẫu ${String(i).padStart(2, '0')}`,
+      description: i % 3 === 0 ? null : `Mô tả khóa học ${i}.\nDòng thứ hai của mô tả.`,
+      subject: subjects[i % subjects.length],
+      level: i % 2 ? 'Cơ bản' : null,
+      published: true,
+      published_at: iso(i * 60),
+      deleted: false,
+      requirement: i % 4 === 0 ? null : { min_final_score: '70.50', required_learning_material_percent: 80, video_watch_threshold_percent: 90, updated_at: iso(i * 70) },
+    })
+  }
+  courses.get(1).title = 'Nhập môn Cơ sở dữ liệu'
+  courses.get(2).title = 'Lập trình Web với Laravel'
+  // Đã gỡ công bố nhưng sinh viên đã đăng ký → vẫn xem được; không có trong danh mục
+  courses.set(20, { id: 20, title: 'Khóa học đã gỡ công bố', description: 'Mô tả.', subject: 'Tin học', level: 'Nâng cao', published: false, published_at: null, deleted: false, requirement: null })
+  // Bản nháp, chưa đăng ký → 404
+  courses.set(30, { id: 30, title: 'Khóa học bản nháp', description: null, subject: 'Tin học', level: null, published: false, published_at: null, deleted: false, requirement: null })
+  enrollments = [
+    { id: 900, user_id: student.id, course_id: 2, status: 'in_progress', enrolled_at: iso(300), completed_at: null },
+    { id: 901, user_id: student.id, course_id: 20, status: 'in_progress', enrolled_at: iso(5000), completed_at: null },
+    { id: 902, user_id: student.id, course_id: 7, status: 'completed', enrolled_at: iso(9000), completed_at: iso(100) },
+    { id: 903, user_id: 99, course_id: 3, status: 'in_progress', enrolled_at: iso(10), completed_at: null }, // của sinh viên khác
+  ]
+  nextEnrollmentId = 1000
+  // catalogDelayByPage / detailDelayById: trễ riêng theo trang / theo id; detailFailById: lỗi riêng theo id (tái hiện race)
+  control = { delayMs: 120, catalog: 'normal', detail: 'normal', enroll: null, enrollDelayMs: 0, catalogDelayByPage: {}, detailDelayById: {}, detailFailById: {} }
+  // S2 – my-courses: chế độ phản hồi (normal | empty | network | invalid | {status, body}) và trễ riêng theo trang
+  Object.assign(control, { myCourses: 'normal', myCoursesDelayByPage: {} })
+  // S3 – khu vực học tập: chế độ phản hồi + trễ/lỗi riêng theo id học liệu; injectFilePath thêm file_path vào resource
+  // để kiểm chứng giao diện KHÔNG hiển thị trường này (backend thật không bao giờ trả file_path)
+  Object.assign(control, { materials: 'normal', materialsDelayMs: 0, materialDelayById: {}, materialFailById: {}, content: 'normal', contentDelayById: {}, contentFailById: {}, quizzes: 'normal', injectFilePath: false })
+
+  // S3 – học liệu (course_documents + documents). Khóa 2: sinh viên đăng ký lúc iso(300).
+  //   205 ngừng sử dụng TRƯỚC khi đăng ký → không được xem; 202 ngừng sử dụng SAU khi đăng ký → vẫn xem (nhãn).
+  //   203 chưa có nội dung; 204 nội dung bị cắt. Thứ tự sort_order khác thứ tự id.
+  const longText = Array.from({ length: 40 }, (_, i) => `Đoạn ${i + 1}: Laravel là framework PHP.`).join('\n')
+  materials = [
+    { id: 205, course_id: 2, title: 'Tài liệu đã ngừng trước khi đăng ký', file_type: 'pdf', file_size: 1024, sort_order: 0, retired_at: iso(400), content: 'KHÔNG ĐƯỢC XEM' },
+    { id: 204, course_id: 2, title: 'Bài 1 – Tổng quan Laravel', file_type: 'pdf', file_size: 2_500_000, sort_order: 1, retired_at: null, content: longText, truncated: true },
+    { id: 201, course_id: 2, title: 'Bài 2 – Routing', file_type: 'docx', file_size: 52_000, sort_order: 2, retired_at: null, content: 'Dòng thứ nhất\nDòng thứ hai\n\n    Dòng thụt lề 4 khoảng trắng\n<b>Không phải HTML</b>' },
+    { id: 202, course_id: 2, title: 'Bài 3 – Middleware (bản cũ)', file_type: 'pptx', file_size: 800_000, sort_order: 3, retired_at: iso(100), content: 'Nội dung middleware bản cũ.' },
+    { id: 203, course_id: 2, title: 'Bài 4 – Bài tập chưa trích xuất', file_type: 'txt', file_size: 900, sort_order: 4, retired_at: null, content: null },
+    { id: 206, course_id: 2, title: 'Bài 5 – Tổng kết', file_type: 'pdf', file_size: 300_000, sort_order: 5, retired_at: null, content: 'Tổng kết khóa học.' },
+    { id: 101, course_id: 1, title: 'Học liệu của khóa 1', file_type: 'pdf', file_size: 1000, sort_order: 1, retired_at: null, content: 'Nội dung khóa 1' },
+    { id: 2001, course_id: 20, title: 'Học liệu khóa đã gỡ công bố', file_type: 'pdf', file_size: 1000, sort_order: 1, retired_at: null, content: 'Khóa đã gỡ công bố – sinh viên cũ vẫn đọc được.' },
+    { id: 701, course_id: 7, title: 'Học liệu ôn tập', file_type: 'txt', file_size: 1000, sort_order: 1, retired_at: null, content: 'Nội dung ôn tập của khóa đã hoàn thành.' },
+  ]
+  quizzes = [
+    { id: 50, course_id: 2, title: 'Quiz chương 1', question_count: 10, is_required: true, sort_order: 2, review_status: 'approved' },
+    { id: 51, course_id: 2, title: 'Quiz ôn tập', question_count: 5, is_required: false, sort_order: 1, review_status: 'approved' },
+    { id: 52, course_id: 2, title: 'Quiz chờ duyệt', question_count: 8, is_required: false, sort_order: 3, review_status: 'pending' },
+  ]
+  // S5.4d – đề quiz (questions theo id tăng dần) và bài nộp (submissions + snapshot câu trả lời) trong bộ nhớ.
+  //   Đáp án đúng xoay vòng A, B, C, D; câu 1 của quiz 51 có nội dung dạng HTML để kiểm tra hiển thị an toàn.
+  const KEYS = ['A', 'B', 'C', 'D']
+  const makeQuestions = (quizId, n) => Array.from({ length: n }, (_, i) => ({
+    id: quizId * 100 + i + 1,
+    content: quizId === 51 && i === 0 ? 'Câu 1: Thẻ <b>WHERE</b> lọc dữ liệu khi nào?' : `Câu hỏi ${i + 1} của quiz ${quizId}?`,
+    choices: KEYS.map((key) => ({ key, text: `Phương án ${key} – câu ${i + 1}` })),
+    correct: KEYS[i % 4],
+    explanation: `Giải thích câu ${i + 1}: đáp án đúng là ${KEYS[i % 4]}.`,
+  }))
+  quizQuestions = { 50: makeQuestions(50, 10), 51: makeQuestions(51, 5) }
+  submissions = []
+  nextSubmissionId = 5000
+  // quizAttempt: chế độ phản hồi GET đề; submission: chế độ mặc định của POST nộp bài; submissionQueue: danh sách chế
+  // độ dùng lần lượt cho từng POST (normal | network | unreachable | store_then_unreachable | {status, body}); submissionDelayMs: trễ
+  // TRƯỚC khi xử lý (bài vẫn được lưu sau khi trễ – mô phỏng server nhận bài dù client đã timeout)
+  Object.assign(control, { quizAttempt: 'normal', quizAttemptDelayMs: 0, submission: 'normal', submissionQueue: [], submissionDelayMs: 0 })
+  // S4 – tài liệu cá nhân (DocumentController::show, DocumentExtractionController, DocumentStatusResolver).
+  //   status: not_started | processing | completed | empty | failed; outcome: kết quả khi được yêu cầu trích xuất.
+  const doc = (id, title, file_type, extra = {}) => ({ id, user_id: student.id, title, subject: 'Cơ sở dữ liệu', file_type, file_size: 120_000, status: 'not_started', content: null, error: null, truncated: false, outcome: null, created_at: iso(600), pendingContent: 'Chương 1\nKhái niệm cơ sở dữ liệu\n\n    Mô hình quan hệ\n<script>alert(1)</script>', ...extra })
+  const longDoc = Array.from({ length: 60 }, (_, i) => `Mục ${i + 1}: Chuẩn hóa dữ liệu và khóa chính.`).join('\n')
+  documents = new Map([
+    doc(501, 'Giáo trình CSDL chương 1', 'pdf', { created_at: iso(50) }),
+    doc(502, 'Bài giảng dài đã trích xuất', 'docx', { created_at: iso(10), status: 'completed', content: longDoc, truncated: true }),
+    doc(503, 'Đề cương được mã hóa', 'pdf', { created_at: iso(300), status: 'failed', error: { code: 'pdf_encrypted', message: 'Tệp PDF được bảo vệ bằng mật khẩu hoặc mã hóa nên không thể trích xuất nội dung.' } }),
+    doc(504, 'Ảnh chụp bảng biểu', 'pdf', { created_at: iso(20), status: 'empty', content: '' }),
+    doc(505, 'Slide đang xử lý', 'pptx', { created_at: iso(200), status: 'processing' }),
+    doc(506, 'Tài liệu của sinh viên khác', 'pdf', { created_at: iso(1), user_id: 99, status: 'completed', content: 'BÍ MẬT' }),
+    doc(507, 'Tệp bị hỏng', 'docx', { created_at: iso(20), outcome: { status: 422, code: 'file_corrupted', message: 'Không đọc được nội dung tệp. Tệp có thể bị hỏng hoặc không đúng định dạng.' } }),
+    doc(508, 'Tài liệu rất lớn', 'pdf', { created_at: iso(100) }),
+    doc(509, 'Tệp mất trên máy chủ', 'pdf', { created_at: iso(400), status: 'failed', error: { code: 'file_missing', message: 'Không tìm thấy tệp của tài liệu trên máy chủ.' } }),
+    doc(510, 'Tài liệu kiểm thử lỗi', 'txt', { created_at: iso(400) }),
+  ].map((d) => [d.id, d]))
+  Object.assign(control, { documentDetail: 'normal', extract: 'normal', extractDelayMs: 0, extractHang: false, documentContent: 'normal' })
+  // S4 phần 2 – GET /api/documents (Dashboard): chế độ phản hồi + trễ
+  Object.assign(control, { documents: 'normal', documentsDelayMs: 0 })
+  log = []
+}
+reset()
+
+function send(res, status, body, cookies = []) {
+  res.writeHead(status, {
+    'Access-Control-Allow-Origin': ORIGIN,
+    'Access-Control-Allow-Credentials': 'true',
+    'Access-Control-Allow-Headers': 'Content-Type, Accept, X-XSRF-TOKEN, X-Requested-With',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    ...(cookies.length ? { 'Set-Cookie': cookies } : {}),
+  })
+  res.end(body !== undefined ? JSON.stringify(body) : undefined)
+}
+const cookiesOf = (h = '') => Object.fromEntries(h.split(';').filter(Boolean).map((c) => { const i = c.indexOf('='); return [c.slice(0, i).trim(), decodeURIComponent(c.slice(i + 1))] }))
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const own = (courseId) => enrollments.find((e) => e.user_id === student.id && e.course_id === courseId) ?? null
+const requirementResource = (r) => r && { min_final_score: r.min_final_score, required_learning_material_percent: r.required_learning_material_percent, video_watch_threshold_percent: r.video_watch_threshold_percent, updated_at: r.updated_at }
+const enrollmentResource = (e, withCourse = false) => ({ id: e.id, course_id: e.course_id, status: e.status, enrolled_at: e.enrolled_at, completed_at: e.completed_at, ...(withCourse ? { course: courseResource(courses.get(e.course_id), false) } : {}) })
+function courseResource(c, withEnrollment = true) {
+  const r = { id: c.id, title: c.title, description: c.description, subject: c.subject, level: c.level, is_published: c.published, published_at: c.published_at, completion_requirement: requirementResource(c.requirement) }
+  if (withEnrollment) { const e = own(c.id); r.enrollment = e ? enrollmentResource(e) : null }
+  return r
+}
+/** Quy tắc CoursePolicy::view cho sinh viên */
+const visible = (c) => c && !c.deleted && (c.published || own(c.id) !== null)
+const NOT_FOUND = { message: 'Không tìm thấy khóa học.' }
+
+/** Ghi đè phản hồi theo kịch bản: 'network' cắt kết nối; { status, body } trả nguyên văn */
+function override(res, mode) {
+  if (!mode || mode === 'normal') return false
+  if (mode === 'network') { res.socket.destroy(); return true }
+  if (mode === 'empty') return false
+  if (mode === 'invalid') { send(res, 200, { items: [] }); return true }
+  if (typeof mode === 'object') { send(res, mode.status, mode.body); return true }
+  return false
+}
+
+createServer(async (req, res) => {
+  const chunks = []
+  for await (const c of req) chunks.push(c)
+  const raw = Buffer.concat(chunks).toString()
+  const url = new URL(req.url, `http://localhost:${PORT}`)
+  if (req.method === 'OPTIONS') return send(res, 204)
+
+  // ---- Điều khiển kịch bản (chỉ dành cho script kiểm thử) ----
+  if (url.pathname === '/__log') return send(res, 200, log)
+  if (url.pathname === '/__reset') { reset(); return send(res, 200, { ok: true }) }
+  // S5.4d – bài nộp đã lưu (không kèm snapshot) để kiểm thử xác nhận không có bài trùng
+  if (url.pathname === '/__submissions') return send(res, 200, submissions.map((s) => ({ id: s.id, token: s.token, course_id: s.course_id, quiz_id: s.quiz_id, attempt_type: s.attempt_type, time_spent_seconds: s.time_spent_seconds })))
+  if (url.pathname === '/__control') {
+    const patch = raw ? JSON.parse(raw) : {}
+    if (patch.preEnroll) enrollments.push({ id: nextEnrollmentId++, user_id: student.id, course_id: patch.preEnroll, status: 'in_progress', enrolled_at: iso(1), completed_at: null })
+    if (patch.unpublish) courses.get(patch.unpublish).published = false
+    // S2: đăng ký thêm cho sinh viên thử vào n khóa học đã công bố chưa đăng ký; cùng enrolled_at (cũ hơn dữ liệu sẵn có)
+    // để kiểm tra phân trang và thứ tự phụ theo id giảm dần
+    if (patch.seedEnrollments) {
+      const seedAt = iso(20000)
+      const targets = [...courses.values()].filter((c) => c.published && !own(c.id)).slice(0, patch.seedEnrollments)
+      for (const c of targets) enrollments.push({ id: nextEnrollmentId++, user_id: student.id, course_id: c.id, status: 'in_progress', enrolled_at: seedAt, completed_at: null })
+    }
+    if (patch.completeEnrollmentFor) { const e = own(patch.completeEnrollmentFor); if (e) { e.status = 'completed'; e.completed_at = iso(1) } }
+    delete patch.preEnroll; delete patch.unpublish; delete patch.seedEnrollments; delete patch.completeEnrollmentFor
+    Object.assign(control, patch)
+    return send(res, 200, control)
+  }
+
+  const cookies = cookiesOf(req.headers.cookie)
+  log.push({ method: req.method, path: url.pathname, query: url.search, body: raw || null, xsrf: Boolean(req.headers['x-xsrf-token']), at: Date.now() })
+  await sleep(control.delayMs)
+
+  if (url.pathname === '/sanctum/csrf-cookie') return send(res, 204, undefined, [`XSRF-TOKEN=${randomBytes(8).toString('hex')}; Path=/; SameSite=Lax`])
+  const user = cookies.mock_role === 'student' ? student : cookies.mock_role === 'admin' ? admin : null
+  if (!user) return send(res, 401, { message: 'Unauthenticated.' })
+  if (url.pathname === '/api/auth/me') return send(res, 200, { data: user })
+  if (url.pathname === '/api/admin/access' && user.role === 'admin') return send(res, 200, { data: { role: 'admin' } })
+
+  // ---- S4 phần 2: GET /api/documents (DocumentController::index) – chỉ tài liệu personal của người gọi, created_at
+  // giảm dần rồi id giảm dần, phân trang (per_page 1–50, mặc định 10), meta.subjects; resource KHÔNG có trạng thái
+  // trích xuất (withProcessing chỉ ở API chi tiết) và không có file_path. ----
+  if (url.pathname === '/api/documents' && req.method === 'GET') {
+    if (user.role !== 'student') return send(res, 403, { message: 'Bạn không có quyền truy cập chức năng này.', code: 'forbidden' })
+    await sleep(control.documentsDelayMs)
+    if (override(res, control.documents)) return
+    const per = Number(url.searchParams.get('per_page') ?? 10)
+    const page = Number(url.searchParams.get('page') ?? 1)
+    if (!Number.isInteger(per) || per < 1 || per > 50) return send(res, 422, { message: 'Số tài liệu mỗi trang không hợp lệ.', errors: { per_page: ['Số tài liệu mỗi trang không hợp lệ.'] } })
+    const mine = control.documents === 'empty' ? [] : [...documents.values()].filter((x) => x.user_id === student.id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
+    const hasText = (x) => typeof x.content === 'string' && x.content !== ''
+    const listResource = (x) => ({ id: x.id, title: x.title, subject: x.subject, original_name: `${x.title}.${x.file_type}`, mime_type: 'application/octet-stream', file_type: x.file_type, file_size: x.file_size, has_content: hasText(x), has_summary: false, created_at: x.created_at, updated_at: iso(60), ...(control.injectFilePath ? { file_path: `documents/${x.user_id}/secret-${x.id}.${x.file_type}` } : {}) })
+    const last = Math.max(1, Math.ceil(mine.length / per))
+    return send(res, 200, { data: mine.slice((page - 1) * per, page * per).map(listResource), links: {}, meta: { current_page: page, last_page: last, per_page: per, total: mine.length, subjects: [...new Set(mine.map((x) => x.subject))].sort() } })
+  }
+
+  // ---- S4: tài liệu cá nhân – role:student; chỉ chủ sở hữu, còn lại 404 (ResolvesOwnedDocument) ----
+  const docMatch = url.pathname.match(/^\/api\/documents\/(\d+)(\/extract|\/content)?$/)
+  if (docMatch) {
+    if (user.role !== 'student') return send(res, 403, { message: 'Bạn không có quyền truy cập chức năng này.', code: 'forbidden' })
+    const d = documents.get(Number(docMatch[1]))
+    const owned = d && d.user_id === student.id ? d : null
+    const DOC_NOT_FOUND = { message: 'Không tìm thấy tài liệu.' }
+    const hasContent = (x) => typeof x.content === 'string' && x.content !== ''
+    const docResource = (x) => ({ id: x.id, title: x.title, subject: x.subject, original_name: `${x.title}.${x.file_type}`, mime_type: 'application/octet-stream', file_type: x.file_type, file_size: x.file_size, has_content: hasContent(x), has_summary: false, extraction_status: x.status, extraction_error: x.status === 'failed' ? x.error : null, created_at: x.created_at, updated_at: iso(60), ...(control.injectFilePath ? { file_path: `documents/${x.user_id}/secret-${x.id}.${x.file_type}` } : {}) })
+    const action = docMatch[2]
+    if (!action && req.method === 'GET') {
+      if (override(res, control.documentDetail)) return
+      if (!owned) return send(res, 404, DOC_NOT_FOUND)
+      return send(res, 200, { data: docResource(owned) })
+    }
+    if (action === '/extract' && req.method === 'POST') {
+      if (!req.headers['x-xsrf-token']) return send(res, 419, { message: 'CSRF token mismatch.' })
+      if (control.extractHang) { if (owned) owned.status = 'processing'; return } // server vẫn xử lý, không trả lời
+      await sleep(control.extractDelayMs)
+      if (override(res, control.extract)) return
+      if (!owned) return send(res, 404, DOC_NOT_FOUND)
+      if (owned.status === 'processing') return send(res, 409, { message: 'Tài liệu đang được trích xuất nội dung. Vui lòng chờ trong giây lát.', code: 'extraction_in_progress' })
+      if (owned.status === 'completed' || owned.status === 'empty') return send(res, 409, { message: 'Tài liệu đã được trích xuất nội dung.', code: 'already_extracted' })
+      if (owned.outcome) {
+        owned.status = 'failed'
+        owned.error = { code: owned.outcome.code, message: owned.outcome.message }
+        return send(res, owned.outcome.status, { message: owned.outcome.message, code: owned.outcome.code })
+      }
+      owned.content = owned.pendingContent
+      owned.status = owned.content === '' ? 'empty' : 'completed'
+      owned.error = null
+      return send(res, 200, { data: { document: docResource(owned), extraction: { status: owned.status, stored_chars: owned.content.length, truncated: false } } })
+    }
+    if (action === '/content' && req.method === 'GET') {
+      if (override(res, control.documentContent)) return
+      if (!owned) return send(res, 404, DOC_NOT_FOUND)
+      if (!hasContent(owned)) return send(res, 409, { message: 'Tài liệu chưa có nội dung văn bản. Hãy trích xuất nội dung trước.', code: 'content_not_ready' })
+      const stored = owned.truncated ? 250000 : owned.content.length
+      return send(res, 200, { data: { text: owned.content, stored_chars: stored, returned_chars: owned.content.length, display_limit: 100000, storage_limit: 200000, truncated_for_display: owned.truncated, truncated_at_storage: owned.truncated } })
+    }
+    return send(res, 404, { message: 'Not found' })
+  }
+  // GET /api/student/my-courses – chỉ enrollment của người gọi, enrolled_at giảm dần rồi id giảm dần, phân trang;
+  // course lồng KHÔNG có `enrollment` (quan hệ enrollments không được nạp ở backend). q/subject bị bỏ qua như backend.
+  if (url.pathname === '/api/student/my-courses' && req.method === 'GET') {
+    if (user.role !== 'student') return send(res, 403, { message: 'Bạn không có quyền truy cập chức năng này.', code: 'forbidden' })
+    const per = Number(url.searchParams.get('per_page') ?? 10)
+    const page = Number(url.searchParams.get('page') ?? 1)
+    await sleep(control.myCoursesDelayByPage[page] ?? 0)
+    if (override(res, control.myCourses)) return
+    if (!Number.isInteger(per) || per < 1 || per > 50) return send(res, 422, { message: 'Mỗi trang hiển thị tối đa 50 khóa học.', errors: { per_page: ['Mỗi trang hiển thị tối đa 50 khóa học.'] } })
+    const mine = control.myCourses === 'empty' ? [] : enrollments
+      .filter((e) => e.user_id === student.id)
+      .sort((a, b) => b.enrolled_at.localeCompare(a.enrolled_at) || b.id - a.id)
+    const last = Math.max(1, Math.ceil(mine.length / per))
+    return send(res, 200, { data: mine.slice((page - 1) * per, page * per).map((e) => enrollmentResource(e, true)), links: {}, meta: { current_page: page, last_page: last, per_page: per, total: mine.length } })
+  }
+  if (!url.pathname.startsWith('/api/student/courses')) return send(res, 404, { message: 'Not found' })
+  if (user.role !== 'student') return send(res, 403, { message: 'Bạn không có quyền truy cập chức năng này.', code: 'forbidden' })
+
+  const parts = url.pathname.replace('/api/student/courses', '').split('/').filter(Boolean)
+
+  // GET /api/student/courses
+  if (parts.length === 0 && req.method === 'GET') {
+    if (override(res, control.catalog)) return
+    const q = url.searchParams.get('q') ?? ''
+    const per = Number(url.searchParams.get('per_page') ?? 10)
+    const page = Number(url.searchParams.get('page') ?? 1)
+    await sleep(control.catalogDelayByPage[page] ?? 0)
+    if (q.length > 100) return send(res, 422, { message: 'Từ khóa tìm kiếm không được vượt quá 100 ký tự.', errors: { q: ['Từ khóa tìm kiếm không được vượt quá 100 ký tự.'] } })
+    if (!Number.isInteger(per) || per < 1 || per > 50) return send(res, 422, { message: 'Mỗi trang hiển thị tối đa 50 khóa học.', errors: { per_page: ['Mỗi trang hiển thị tối đa 50 khóa học.'] } })
+    let items = control.catalog === 'empty' ? [] : [...courses.values()].filter((c) => c.published && !c.deleted)
+    if (q) items = items.filter((c) => (c.title + ' ' + c.subject).toLowerCase().includes(q.toLowerCase()))
+    items.sort((a, b) => b.published_at.localeCompare(a.published_at) || b.id - a.id)
+    const last = Math.max(1, Math.ceil(items.length / per))
+    return send(res, 200, { data: items.slice((page - 1) * per, page * per).map((c) => courseResource(c)), links: {}, meta: { current_page: page, last_page: last, per_page: per, total: items.length } })
+  }
+
+  const id = /^\d+$/.test(parts[0] ?? '') ? Number(parts[0]) : null
+  const course = id === null ? null : courses.get(id)
+
+  // GET /api/student/courses/{id}
+  if (parts.length === 1 && req.method === 'GET') {
+    if (override(res, control.detail)) return
+    await sleep(control.detailDelayById[id] ?? 0)
+    if (override(res, control.detailFailById[id])) return
+    if (!visible(course)) return send(res, 404, NOT_FOUND)
+    return send(res, 200, { data: courseResource(course) })
+  }
+
+  // POST /api/student/courses/{id}/enroll
+  if (parts.length === 2 && parts[1] === 'enroll' && req.method === 'POST') {
+    if (!req.headers['x-xsrf-token']) return send(res, 419, { message: 'CSRF token mismatch.' })
+    await sleep(control.enrollDelayMs)
+    if (override(res, control.enroll)) return
+    if (!visible(course)) return send(res, 404, NOT_FOUND)
+    const existing = own(course.id)
+    if (existing) return send(res, 200, { data: enrollmentResource(existing, true) })
+    if (!course.published) return send(res, 404, NOT_FOUND)
+    const created = { id: nextEnrollmentId++, user_id: student.id, course_id: course.id, status: 'in_progress', enrolled_at: new Date().toISOString(), completed_at: null }
+    enrollments.push(created)
+    return send(res, 201, { data: enrollmentResource(created, true) })
+  }
+
+  // ---- S5.4d (P0.3-1): làm quiz – StudentQuizController::show (QuizAttemptResolver) và
+  // StudentQuizSubmissionController::store (SubmitQuizRequest → tra token → replay 200/409 → request mới 404/422 → 201).
+  // Đặt TRƯỚC khối S3 vì khối đó xử lý mọi GET .../quizzes/... như học liệu. ----
+  const quizId = parts[1] === 'quizzes' && /^\d+$/.test(parts[2] ?? '') ? Number(parts[2]) : null
+  const isQuizShow = quizId !== null && parts.length === 3 && req.method === 'GET'
+  const isQuizSubmit = quizId !== null && parts.length === 4 && parts[3] === 'submissions' && req.method === 'POST'
+  if (isQuizShow || isQuizSubmit) {
+    const QUIZ_NOT_FOUND = { message: 'Không tìm thấy quiz của khóa học.' }
+    const resolveQuiz = () => {
+      if (!visible(course)) return null
+      const enrollment = own(course.id)
+      const quiz = quizzes.find((q) => q.id === quizId && q.course_id === course.id && q.review_status === 'approved')
+      const questions = quizQuestions[quizId]
+      if (!enrollment || !quiz || !questions || questions.length !== quiz.question_count) return null
+      return { enrollment, quiz, questions }
+    }
+    if (isQuizShow) {
+      await sleep(control.quizAttemptDelayMs)
+      if (override(res, control.quizAttempt)) return
+      const found = resolveQuiz()
+      if (!found) return send(res, 404, QUIZ_NOT_FOUND)
+      // Không có correct_answer / explanation (StudentQuizAttemptResource)
+      return send(res, 200, { data: { id: found.quiz.id, title: found.quiz.title, question_count: found.quiz.question_count, is_required: found.quiz.is_required, questions: found.questions.map((q, i) => ({ id: q.id, position: i + 1, content: q.content, choices: q.choices })) } })
+    }
+
+    if (!req.headers['x-xsrf-token']) return send(res, 419, { message: 'CSRF token mismatch.' })
+    await sleep(control.submissionDelayMs)
+    const mode = control.submissionQueue.length ? control.submissionQueue.shift() : control.submission
+    // unreachable: phản hồi KHÔNG có header CORS → trình duyệt chặn, trang nhận lỗi mạng một cách xác định ('network'
+    // cắt socket thì Chrome có thể tự gửi lại POST trên kết nối mới, trang sẽ không thấy lỗi)
+    const unreachable = () => { res.writeHead(504, { 'Content-Type': 'text/plain' }); res.end('Gateway Timeout') }
+    if (mode === 'unreachable') return unreachable()
+    if (mode !== 'store_then_unreachable' && override(res, mode)) return
+
+    // SubmitQuizRequest – chỉ định dạng
+    let body = null
+    try { body = JSON.parse(raw) } catch { /* body không phải JSON */ }
+    const fail = (field, message) => send(res, 422, { message, errors: { [field]: [message] } })
+    const token = typeof body?.client_attempt_token === 'string' ? body.client_attempt_token.trim().toLowerCase() : null
+    if (!token || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(token)) return fail('client_attempt_token', 'Mã lượt nộp không hợp lệ.')
+    if (!Number.isInteger(body.time_spent_seconds) || body.time_spent_seconds < 0 || body.time_spent_seconds > 86400) return fail('time_spent_seconds', 'Thời gian làm bài không hợp lệ.')
+    if (!Array.isArray(body.answers) || body.answers.length < 5 || body.answers.length > 20) return fail('answers', 'Bài nộp phải có từ 5 đến 20 câu trả lời.')
+    for (const [index, answer] of body.answers.entries()) {
+      const keys = answer && typeof answer === 'object' && !Array.isArray(answer) ? Object.keys(answer) : null
+      if (!keys || keys.some((k) => k !== 'question_id' && k !== 'selected_answer')) return fail(`answers.${index}`, 'Mỗi câu trả lời chỉ gồm question_id và selected_answer.')
+      if (!Number.isInteger(answer.question_id) || answer.question_id < 1) return fail(`answers.${index}.question_id`, 'Mã câu hỏi không hợp lệ.')
+      if (!('selected_answer' in answer)) return fail(`answers.${index}.selected_answer`, 'Thiếu lựa chọn (dùng null nếu bỏ qua câu hỏi).')
+      if (answer.selected_answer !== null && !['A', 'B', 'C', 'D'].includes(answer.selected_answer)) return fail(`answers.${index}.selected_answer`, 'Lựa chọn phải là A, B, C, D hoặc null.')
+    }
+
+    const resource = (s) => ({ id: s.id, course_id: s.course_id, quiz_id: s.quiz_id, attempt_type: s.attempt_type, score: s.score, correct_count: s.correct_count, question_count: s.question_count, time_spent_seconds: s.time_spent_seconds, submitted_at: s.submitted_at, answers: s.answers })
+    // Tra token theo người gọi TRƯỚC mọi kiểm tra khóa học/quiz: replay → 200, khác nội dung → 409
+    const existing = submissions.find((s) => s.user_id === student.id && s.token === token)
+    if (existing) {
+      const sent = Object.fromEntries(body.answers.map((a) => [a.question_id, a.selected_answer]))
+      const same = existing.course_id === id && existing.quiz_id === quizId && existing.time_spent_seconds === body.time_spent_seconds
+        && Object.keys(sent).length === body.answers.length && existing.answers.length === body.answers.length
+        && existing.answers.every((a) => a.question_id in sent && sent[a.question_id] === a.selected_answer)
+      if (!same) return send(res, 409, { message: 'Mã lượt nộp này đã được dùng cho một bài nộp khác.', code: 'submission_token_conflict' })
+      return send(res, 200, { data: resource(existing) })
+    }
+
+    const found = resolveQuiz()
+    if (!found) return send(res, 404, QUIZ_NOT_FOUND)
+    const ids = body.answers.map((a) => a.question_id)
+    if (new Set(ids).size !== ids.length) return fail('answers', 'Mỗi câu hỏi chỉ được trả lời một lần.')
+    if (ids.length !== found.questions.length || !found.questions.every((q) => ids.includes(q.id))) return fail('answers', 'Bài nộp phải trả lời đúng và đủ các câu hỏi của quiz.')
+    const selected = Object.fromEntries(body.answers.map((a) => [a.question_id, a.selected_answer]))
+    const rows = found.questions.map((q, i) => ({ position: i + 1, question_id: q.id, content: q.content, choices: q.choices, selected_answer: selected[q.id], correct_answer: q.correct, is_correct: selected[q.id] === q.correct, explanation: q.explanation }))
+    const correct = rows.filter((r) => r.is_correct).length
+    const n = rows.length
+    const hundredths = Math.floor((20000 * correct + n) / (2 * n)) // QuizGrader: intdiv(20000·c + n, 2n)
+    const stored = {
+      id: nextSubmissionId++, user_id: student.id, course_id: id, quiz_id: quizId, token,
+      attempt_type: found.enrollment.status === 'completed' ? 'practice' : 'official',
+      score: (hundredths / 100).toFixed(2), correct_count: correct, question_count: n,
+      time_spent_seconds: body.time_spent_seconds, submitted_at: new Date().toISOString(), answers: rows,
+    }
+    submissions.push(stored)
+    // Server đã lưu bài nhưng client không nhận được phản hồi
+    if (mode === 'store_then_unreachable') return unreachable()
+    return send(res, 201, { data: resource(stored) })
+  }
+
+  // ---- S3: học liệu và quiz (StudentCourseMaterialController, StudentCourseController::quizzes) ----
+  // Khóa học phải xem được (CoursePolicy) và người gọi phải có enrollment của chính mình; học liệu ngừng sử dụng
+  // chỉ xem được khi enrolled_at < retired_at (CourseDocumentPolicy); không đủ quyền / sai khóa học → 404.
+  if (req.method === 'GET' && (parts[1] === 'materials' || parts[1] === 'quizzes')) {
+    if (!visible(course)) return send(res, 404, NOT_FOUND)
+    const enrollment = own(course.id)
+    if (parts[1] === 'quizzes' && parts.length === 2) {
+      if (!enrollment) return send(res, 404, { message: 'Không tìm thấy quiz của khóa học.' })
+      if (override(res, control.quizzes)) return
+      const list = control.quizzes === 'empty' ? [] : quizzes.filter((q) => q.course_id === course.id && q.review_status === 'approved')
+      return send(res, 200, { data: list.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id).map((q) => ({ id: q.id, title: q.title, question_count: q.question_count, is_required: q.is_required, sort_order: q.sort_order })) })
+    }
+    if (!enrollment) return send(res, 404, { message: 'Không tìm thấy học liệu.' })
+    const canSee = (m) => m.course_id === course.id && (m.retired_at === null || enrollment.enrolled_at < m.retired_at)
+    const resource = (m) => ({ id: m.id, course_id: m.course_id, title: m.title, material_type: 'document', original_name: `${m.title}.${m.file_type}`, mime_type: 'application/octet-stream', file_type: m.file_type, file_size: m.file_size, sort_order: m.sort_order, is_retired: m.retired_at !== null, has_content: m.content !== null, ...(control.injectFilePath ? { file_path: `course-materials/${m.course_id}/secret-${m.id}.${m.file_type}` } : {}) })
+    if (parts.length === 2) {
+      await sleep(control.materialsDelayMs)
+      if (override(res, control.materials)) return
+      const list = control.materials === 'empty' ? [] : materials.filter(canSee)
+      return send(res, 200, { data: list.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id).map(resource) })
+    }
+    const docId = /^\d+$/.test(parts[2] ?? '') ? Number(parts[2]) : null
+    const material = materials.find((m) => m.id === docId && canSee(m))
+    if (parts.length === 3) {
+      await sleep(control.materialDelayById[docId] ?? 0)
+      if (override(res, control.materialFailById[docId])) return
+      if (!material) return send(res, 404, { message: 'Không tìm thấy học liệu.' })
+      return send(res, 200, { data: resource(material) })
+    }
+    if (parts.length === 4 && parts[3] === 'content') {
+      await sleep(control.contentDelayById[docId] ?? 0)
+      if (override(res, control.contentFailById[docId]) || override(res, control.content)) return
+      if (!material) return send(res, 404, { message: 'Không tìm thấy học liệu.' })
+      if (material.content === null) return send(res, 409, { message: 'Tài liệu chưa có nội dung văn bản. Hãy trích xuất nội dung trước.', code: 'content_not_ready' })
+      const stored = material.truncated ? 250000 : material.content.length
+      return send(res, 200, { data: { text: material.content, stored_chars: stored, returned_chars: material.content.length, display_limit: 100000, storage_limit: 200000, truncated_for_display: Boolean(material.truncated), truncated_at_storage: Boolean(material.truncated) } })
+    }
+  }
+
+  return send(res, 404, { message: 'Not found' })
+}).listen(PORT, () => console.log(`mock student API on ${PORT}`))
